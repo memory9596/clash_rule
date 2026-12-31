@@ -174,13 +174,18 @@ func isTier1(asn uint32, isV6 bool) bool {
 	return tier1[asn]
 }
 
-func updateASNData() {
+func updateASNData() error {
 	dest := "asn.txt"
-	downloadFile(asnURL, dest)
+	if err := downloadFile(asnURL, dest); err != nil {
+		return err
+	}
+	return loadASNData(dest)
+}
 
+func loadASNData(dest string) error {
 	file, err := os.Open(dest)
 	if err != nil {
-		return
+		return err
 	}
 	defer file.Close()
 
@@ -194,7 +199,7 @@ func updateASNData() {
 
 		matches := re.FindStringSubmatch(line)
 		if len(matches) == 4 {
-			asnStr, country, desc := matches[1], matches[3], strings.ToLower(matches[2])
+			asnStr, desc, country := matches[1], matches[2], matches[3]
 			if country == "CN" {
 				var asn uint32
 				fmt.Sscanf(asnStr, "%d", &asn)
@@ -202,35 +207,45 @@ func updateASNData() {
 				if _, exists := cdn[asn]; exists {
 					cdn[asn] = true
 				}
-				if !cnBackbone[asn] && !cnIntl[asn] {
-					if strings.Contains(desc, "china telecom") ||
-						strings.Contains(desc, "chinatelecom") ||
-						strings.Contains(desc, "chinanet") ||
-						strings.Contains(desc, "china unicom") ||
-						strings.Contains(desc, "china mobile") ||
-						strings.Contains(desc, "mobile communication co") ||
-						strings.Contains(desc, "mobile communications co") ||
-						strings.Contains(desc, "china tietong") ||
-						strings.Contains(desc, "cernet") ||
-						strings.Contains(desc, "cngi") ||
-						strings.Contains(desc, "china networks") ||
-						strings.Contains(desc, "cnnic") ||
-						strings.Contains(desc, "province network") ||
-						strings.Contains(desc, "idc") ||
-						strings.Contains(desc, "internet exchange point") ||
-						strings.Contains(desc, "vpsor") ||
-						strings.Contains(desc, "kaopu") ||
-						strings.Contains(desc, "sakura") {
-						cnEdge[asn] = true
-					}
+				if !cnBackbone[asn] && !cnIntl[asn] && isCNEdgeName(desc) {
+					cnEdge[asn] = true
 				}
 			}
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		fmt.Fprintf(os.Stderr, "error reading %s: %v\n", dest, err)
+		return err
+	}
+	if len(cnTag) == 0 {
+		return fmt.Errorf("no CN ASNs in %s", dest)
 	}
 	fmt.Printf("Updated ASN Database: Added %d CN tag and %d CN edge network entries\n", len(cnTag), len(cnEdge))
+	return nil
+}
+
+// An edge match also admits routes from downstream ASes, so a generic
+// CNNIC or IDC label alone is not enough to classify a network as an edge.
+func isCNEdgeName(desc string) bool {
+	desc = strings.ToLower(desc)
+	carrierIDC := strings.Contains(desc, "idc") &&
+		(strings.HasPrefix(desc, "ct-") ||
+			strings.HasPrefix(desc, "cncgroup-") ||
+			strings.HasPrefix(desc, "unicom-"))
+
+	return carrierIDC ||
+		strings.HasPrefix(desc, "cnnic-critical-") ||
+		strings.Contains(desc, "china telecom") ||
+		strings.Contains(desc, "chinatelecom") ||
+		strings.Contains(desc, "chinanet") ||
+		strings.Contains(desc, "china unicom") ||
+		strings.Contains(desc, "china mobile") ||
+		strings.Contains(desc, "mobile communication co") ||
+		strings.Contains(desc, "mobile communications co") ||
+		strings.Contains(desc, "china tietong") ||
+		strings.Contains(desc, "cernet") ||
+		strings.Contains(desc, "cngi") ||
+		strings.Contains(desc, "china networks") ||
+		strings.Contains(desc, "internet exchange point")
 }
 
 func matchRules(p []uint32, isV6 bool) bool {
@@ -253,7 +268,8 @@ func matchRules(p []uint32, isV6 bool) bool {
 		return true
 	}
 
-	if n < 2 {
+	// After collapsing prepends, A -> B -> A cannot establish B as A's upstream.
+	if n < 2 || (n >= 3 && p[n-3] == origin) {
 		return false
 	}
 

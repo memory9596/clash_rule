@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"time"
@@ -27,14 +28,21 @@ func downloadFile(url string, dest string) error {
 		return fmt.Errorf("http error: %s", resp.Status)
 	}
 
-	out, err := os.Create(dest)
+	// Only publish complete downloads so the next run cannot reuse a partial file.
+	out, err := os.CreateTemp(filepath.Dir(dest), filepath.Base(dest)+".*.part")
 	if err != nil {
 		return err
 	}
-	defer out.Close()
-
-	_, err = io.Copy(out, resp.Body)
-	return err
+	defer os.Remove(out.Name())
+	_, copyErr := io.Copy(out, resp.Body)
+	closeErr := out.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(out.Name(), dest)
 }
 
 func getRouteViewsLatestURL(baseURL string) (string, error) {

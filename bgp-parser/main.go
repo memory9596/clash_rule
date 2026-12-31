@@ -2,53 +2,47 @@ package main
 
 import (
 	"fmt"
+	"log"
 	"net/netip"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 )
 
+var collectors = []string{"rrc14", "rrc21", "rrc12", "rrc23"}
+
 func main() {
 	start := time.Now()
-
-	updateASNData()
-
+	if err := updateASNData(); err != nil {
+		log.Fatal(err)
+	}
 	dataDir := "./data"
-	os.MkdirAll(dataDir, 0755)
-
-	// rvSources := map[string]string{
-	// 	"005_route-views.amsix": "https://routeviews.org/amsix.ams/bgpdata/",
-	// }
-	// for name, base := range rvSources {
-	// 	if url, err := getRouteViewsLatestURL(base); err == nil {
-	// 		parts := strings.Split(url, "/")
-	// 		fileName := parts[len(parts)-1]
-	// 		downloadFile(url, filepath.Join(dataDir, name+"_"+fileName))
-	// 	}
-	// }
-
-	rrcSources := map[string]string{
-		"001_rrc14": "https://data.ris.ripe.net/rrc14/",
-		"002_rrc21": "https://data.ris.ripe.net/rrc21/",
-		"003_rrc12": "https://data.ris.ripe.net/rrc12/",
-		"004_rrc23": "https://data.ris.ripe.net/rrc23/",
-	}
-	for name, base := range rrcSources {
-		url := base + "latest-bview.gz"
-		parts := strings.Split(url, "/")
-		fileName := parts[len(parts)-1]
-		downloadFile(url, filepath.Join(dataDir, name+"_"+fileName))
+	if err := os.MkdirAll(dataDir, 0755); err != nil {
+		log.Fatal(err)
 	}
 
-	v4Routes, v6Routes := make(map[string]struct{}), make(map[string]struct{})
-	files, _ := os.ReadDir(dataDir)
-
-	for _, f := range files {
-		if !f.IsDir() {
-			processMRTFile(filepath.Join(dataDir, f.Name()), v4Routes, v6Routes)
+	cn, err := loadAPNIC(filepath.Join(dataDir, "delegated-apnic-extended-latest"))
+	if err != nil {
+		fmt.Printf("Warning: APNIC unavailable, using original rules only: %v\n", err)
+	}
+	routes := newRouteTable(cn)
+	// Read one snapshot per collector so stale files cannot cast extra votes.
+	for i, site := range collectors {
+		url := "https://data.ris.ripe.net/" + site + "/latest-bview.gz"
+		path := filepath.Join(dataDir, fmt.Sprintf("%03d_%s_latest-bview.gz", i+1, site))
+		if err := downloadFile(url, path); err != nil {
+			log.Fatalf("%s: %v", site, err)
+		}
+		if err := routes.processMRTFile(site, path); err != nil {
+			log.Fatalf("%s: %v", site, err)
 		}
 	}
+
+	// Supplement the original matches only after processing all collectors.
+	v4Routes, v6Routes := routes.v4, routes.v6
+	before4, before6 := len(v4Routes), len(v6Routes)
+	routes.addRelays()
+	fmt.Printf("Relay additions before aggregation: V4: %d, V6: %d\n", len(v4Routes)-before4, len(v6Routes)-before6)
 
 	if err := fetchCNIXPrefixes(v4Routes, v6Routes); err != nil {
 		fmt.Printf("Warning: failed to fetch IX prefixes: %v\n", err)
